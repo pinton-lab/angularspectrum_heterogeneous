@@ -32,8 +32,8 @@ from angular_spectrum_solver import (
 # Cubic-Burgers Riemann problems (KT scheme)
 # ---------------------------------------------------------------------------
 # Coarse version of validate_cubic_riemann.py: 801 samples instead of
-# 4001. N3=1.0 calibrates the KT kernel to the canonical PDE
-# du/dz = -d(-u^3/3)/dtau (see the march() docstring in that script).
+# 4001. The kernels solve du/dz = N3 d(u^3)/dtau, so N3 = 1/3 gives the
+# canonical PDE du/dz = -d(-u^3/3)/dtau used for the exact solutions.
 
 def _riemann_march(u_left, u_right, nT=801):
     tau = np.linspace(-2.0, 2.0, nT)
@@ -44,7 +44,7 @@ def _riemann_march(u_left, u_right, nT=801):
     field = jnp.array(
         np.where(tau < 0.0, u_left, u_right).astype(np.float32)[None, None, :])
     for _ in range(n_steps):
-        field = _kt_flux_cubic(field, 1.0, dZ, dT)
+        field = _kt_flux_cubic(field, 1.0 / 3.0, dZ, dT)
     return tau, z, np.asarray(field)[0, 0, :]
 
 
@@ -170,3 +170,76 @@ def test_atten_loss_tracking(bowl_setup):
     assert loss_hi.sum() > loss_lo.sum(), (
         'higher alpha0 must record more attenuation loss '
         f'({loss_hi.sum():.3e} vs {loss_lo.sum():.3e})')
+
+
+# ---------------------------------------------------------------------------
+# Quadratic nonlinearity: every flux must solve dp/dz = N d(p^2)/dtau
+# (second harmonic of the Fubini solution).
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize('scheme,tol', [('standard', 0.08), ('tvd', 0.10),
+                                        ('kt', 0.01), ('kt_minmod', 0.02)])
+def test_quadratic_flux_matches_fubini(scheme, tol):
+    import jax.numpy as jnp
+    from scipy.special import jv
+    import angular_spectrum_solver as s
+
+    f0, c, rho, beta, p0, ppp = 1e6, 1500.0, 1000.0, 3.5, 1e6, 64
+    N = beta / (2 * rho * c ** 3)
+    nT, dT = ppp * 8, 1 / (f0 * ppp)
+    t = np.arange(nT) * dT
+    u = jnp.array((p0 * np.sin(2 * np.pi * f0 * t))[None, None, :])
+    sigma, nstep = 0.5, 400
+    dz = sigma / (2 * N * 2 * np.pi * f0 * p0) / nstep
+    step = {
+        'standard': lambda v: s._rusanov_flux_standard(v, N, dz, dT),
+        'tvd': lambda v: s._rusanov_flux_tvd(v, N, dz, dT, 2.0),
+        'kt': lambda v: s._kt_flux(v, N, dz, dT),
+        'kt_minmod': lambda v: s._kt_flux_minmod(v, N, dz, dT),
+    }[scheme]
+    for _ in range(nstep):
+        u = step(u)
+    w = np.asarray(u)[0, 0, ppp * 2:ppp * 6]       # interior periods
+    b2 = abs(np.fft.rfft(w)[8]) / (len(w) / 2) / p0
+    exact = 2 * jv(2, 2 * sigma) / (2 * sigma)
+    assert b2 == pytest.approx(exact, rel=tol)
+
+
+# ---------------------------------------------------------------------------
+# Shock heat (useShockHeat): pIloss = (attenuation + shock loss) / <k/kz>
+# ---------------------------------------------------------------------------
+def test_shock_heat_closes_energy_and_matches_weak_shock():
+    """Lossless plane-wave burst to four shock-formation distances.
+
+    The accumulated heat must equal the decrease of sum_t p^2 (the only
+    sink is the shock), and the loss of the interior periods must match
+    the weak-shock solution (measured +1.5 % at 64 points per period).
+    """
+    from scipy.optimize import brentq
+    f0, c, rho, beta, p0, ppp, sigma = 1e6, 1500.0, 1000.0, 3.5, 1e6, 64, 4.0
+    zs = 1 / (2 * (beta / (2 * rho * c ** 3)) * 2 * np.pi * f0 * p0)
+    nT, dT = ppp * 12, 1 / (f0 * ppp)
+    t = np.arange(nT) * dT
+    w = np.where((t >= 2 / f0) & (t < 10 / f0), p0 * np.sin(2 * np.pi * f0 * t), 0.0)
+    fld = w.reshape(1, 1, -1).astype(np.float32)
+    params = SolverParams(
+        dX=1e-3, dY=1e-3, dT=dT, c0=c, rho0=rho, beta=beta, alpha0=0.0, f0=f0,
+        propDist=sigma * zs, useSplitStep=True, useAdaptiveFiltering=False,
+        dZmin=zs / 50, diagnostic=False, preflight=False, fluxScheme='kt',
+        useAttenLoss=True, useShockHeat=True, boundaryFactor=0.0)
+    out = angular_spectrum_solve(fld, params, verbose=False)
+    field, heat, z = out[0][0, 0], out[4][0, 0], out[5]
+    e0 = float((w ** 2).sum())
+    assert abs(e0 - float((field ** 2).sum()) - heat.sum()) < 1e-3 * e0
+    psi_s = brentq(lambda q: q - sigma * np.sin(q), 1e-3, np.pi)
+    psi = np.linspace(psi_s, np.pi, 20001)
+    ms_exact = np.trapezoid(np.sin(psi) ** 2 * (1 - sigma * np.cos(psi)), psi) / np.pi
+    ms = float((field[ppp * 4:ppp * 8] ** 2).mean()) / p0 ** 2
+    assert z[-1] == pytest.approx(sigma * zs, rel=1e-3)
+    assert (0.5 - ms) / (0.5 - ms_exact) == pytest.approx(1.0, abs=0.03)
+
+
+def test_shock_heat_needs_supported_path(bowl_setup):
+    b = bowl_setup
+    with pytest.raises(ValueError):
+        angular_spectrum_solve(
+            b['field'], _make_params(b, useShockHeat=True), verbose=False)

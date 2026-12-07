@@ -153,11 +153,18 @@ class SolverParams:
     # nonlinearity-obliquity correction); other march variants fall back
     # to the legacy formula with a printed warning.
     useAttenLoss: bool = False
+    # When True (requires useAttenLoss on the split-step KT march),
+    # pIloss[:, :, cc] = (attenuation loss + loss of sum_t p^2 across the
+    # nonlinear sub-step) / <k/kz>. The second term is the energy
+    # dissipated at captured shocks, and the division converts the loss
+    # along z of an oblique beam to deposited heat. Heat per unit volume
+    # and per pulse is then pIloss * dT / (rho0 * c0 * dZ_step).
+    useShockHeat: bool = False
     # --- cubic nonlinearity (shear-shock regime) ---
     # When 2 (default), the solver uses the standard quadratic Burgers
     # operator with coefficient N = β/(2·c₀³·ρ₀) — appropriate for
     # longitudinal acoustic waves in fluids/soft tissue. When 3, the
-    # solver uses the cubic Burgers operator ∂p/∂z = -N₃·∂(p³)/∂t with
+    # solver uses the cubic Burgers operator ∂p/∂z = N₃·∂(p³)/∂τ with
     # coefficient N₃ = β₃/(3·c₀⁵·ρ₀²). Cubic nonlinearity dominates for
     # transverse (shear) waves where β₃ ~ 100--200 in soft tissue
     # (Catheline 2003, Gennisson 2007). Shock formation distance is
@@ -854,7 +861,9 @@ def _rusanov_flux_tvd(field, N, dZ, dT, beta_tvd):
     uL = field[:, :, :-1]
     uR = field[:, :, 1:]
     a = jnp.maximum(jnp.abs(uL), jnp.abs(uR))
-    fluxhalf = 0.5 * (-0.5 * (uL ** 2 + uR ** 2)) - 0.5 * a * (uR - uL)
+    # Same interface flux as _rusanov_flux_standard: dp/dz = N d(p^2)/dtau,
+    # conservation flux f(u) = -u^2 with speed |f'| = 2|u|.
+    fluxhalf = -0.5 * (uL ** 2 + uR ** 2) - a * (uR - uL)
 
     # Flux differences at interior points
     flux_diff = fluxhalf[:, :, 1:] - fluxhalf[:, :, :-1]
@@ -924,13 +933,13 @@ def _kt_rhs(field, N, dT):
     u_minus = field[:, :, :-1] + 0.5 * sigma[:, :, :-1]
     u_plus = field[:, :, 1:] - 0.5 * sigma[:, :, 1:]
 
-    # Local one-sided wave speeds for retarded-time Burgers: f'(u) = -u.
-    a_plus = jnp.maximum(jnp.maximum(-u_minus, -u_plus), 0.0)
-    a_minus = jnp.minimum(jnp.minimum(-u_minus, -u_plus), 0.0)
+    # dp/dz = N d(p^2)/dtau: conservation flux f(u) = -u^2, one-sided
+    # wave speeds from f'(u) = -2u.
+    a_plus = jnp.maximum(jnp.maximum(-2.0 * u_minus, -2.0 * u_plus), 0.0)
+    a_minus = jnp.minimum(jnp.minimum(-2.0 * u_minus, -2.0 * u_plus), 0.0)
 
-    # Retarded-time Burgers flux f(u) = -u^2 / 2.
-    f_minus = -0.5 * u_minus ** 2
-    f_plus = -0.5 * u_plus ** 2
+    f_minus = -u_minus ** 2
+    f_plus = -u_plus ** 2
 
     denom = a_plus - a_minus
     safe_denom = jnp.where(jnp.abs(denom) < 1e-14, 1.0, denom)
@@ -941,7 +950,7 @@ def _kt_rhs(field, N, dT):
     ) / safe_denom
 
     # Fall back to Lax-Friedrichs when the local speeds collapse.
-    lf_flux = 0.5 * (f_minus + f_plus) - 0.5 * jnp.maximum(jnp.abs(u_minus), jnp.abs(u_plus)) * (u_plus - u_minus)
+    lf_flux = 0.5 * (f_minus + f_plus) - jnp.maximum(jnp.abs(u_minus), jnp.abs(u_plus)) * (u_plus - u_minus)
     fluxhalf = jnp.where(jnp.abs(denom) < 1e-14, lf_flux, kt_flux)
 
     flux_diff = fluxhalf[:, :, 1:] - fluxhalf[:, :, :-1]
@@ -960,11 +969,11 @@ def _kt_rhs_minmod(field, N, dT):
     u_minus = field[:, :, :-1] + 0.5 * sigma[:, :, :-1]
     u_plus = field[:, :, 1:] - 0.5 * sigma[:, :, 1:]
 
-    a_plus = jnp.maximum(jnp.maximum(-u_minus, -u_plus), 0.0)
-    a_minus = jnp.minimum(jnp.minimum(-u_minus, -u_plus), 0.0)
+    a_plus = jnp.maximum(jnp.maximum(-2.0 * u_minus, -2.0 * u_plus), 0.0)
+    a_minus = jnp.minimum(jnp.minimum(-2.0 * u_minus, -2.0 * u_plus), 0.0)
 
-    f_minus = -0.5 * u_minus ** 2
-    f_plus = -0.5 * u_plus ** 2
+    f_minus = -u_minus ** 2
+    f_plus = -u_plus ** 2
 
     denom = a_plus - a_minus
     safe_denom = jnp.where(jnp.abs(denom) < 1e-14, 1.0, denom)
@@ -974,7 +983,7 @@ def _kt_rhs_minmod(field, N, dT):
         - a_plus * a_minus * (u_plus - u_minus)
     ) / safe_denom
 
-    lf_flux = 0.5 * (f_minus + f_plus) - 0.5 * jnp.maximum(jnp.abs(u_minus), jnp.abs(u_plus)) * (u_plus - u_minus)
+    lf_flux = 0.5 * (f_minus + f_plus) - jnp.maximum(jnp.abs(u_minus), jnp.abs(u_plus)) * (u_plus - u_minus)
     fluxhalf = jnp.where(jnp.abs(denom) < 1e-14, lf_flux, kt_flux)
 
     flux_diff = fluxhalf[:, :, 1:] - fluxhalf[:, :, :-1]
@@ -994,12 +1003,12 @@ def _kt_flux(field, N, dZ, dT):
 def _kt_flux_adaptive(field, N, dZ, dT, cfl_target=0.5):
     """KT nonlinear step with adaptive sub-cycling for CFL stability.
 
-    If the CFL number N*|u_max|*dZ/dT exceeds cfl_target, the step is
+    If the CFL number 2*N*|u_max|*dZ/dT exceeds cfl_target, the step is
     split into sub-steps that each satisfy the CFL condition.  Each
     sub-step uses SSP-RK2 for second-order accuracy.
     """
     u_max = float(jnp.max(jnp.abs(field)))
-    cfl = N * u_max * dZ / dT
+    cfl = 2.0 * N * u_max * dZ / dT    # characteristic speed is 2 N |u|
     if cfl <= cfl_target or u_max < 1e-30:
         return _kt_flux(field, N, dZ, dT)
 
@@ -1022,18 +1031,23 @@ def _kt_flux_minmod(field, N, dZ, dT):
 
 # ---------------------------------------------------------------------------
 # Cubic-Burgers flux kernels — for shear-shock simulations.
-# The cubic-Burgers equation is ∂p/∂z = -N₃ ∂(p³)/∂t with conservation
-# form flux f(u) = -u³/3 and characteristic speed λ(u) = -u² (always
-# non-positive; cubic Burgers admits compound waves at u=0 sonic point).
+# The cubic-Burgers equation in retarded time is ∂p/∂z = N₃ ∂(p³)/∂τ,
+# i.e. ∂v/∂z = (β₃/c³) v² ∂v/∂τ for the particle velocity v = p/(ρc)
+# (Zabolotskaya et al. 2004, Eq. 37; Wochner et al. 2008, Eq. 20), with
+# N₃ = β₃ / (3 c₀⁵ ρ₀²) and β₃ = (3/2)(1 + (A/2 + D)/μ). Conservation
+# flux f(u) = -u³, characteristic speed f'(u) = -3u² (always
+# non-positive; compound waves at the u=0 sonic point). All three cubic
+# kernels use this convention.
 # Used when SolverParams.nonlinearityOrder == 3.
-# Coefficient convention: N₃ = β₃ / (3 c₀⁵ ρ₀²) for shear cubic.
 # ---------------------------------------------------------------------------
 @jit
 def _rusanov_flux_standard_cubic(field, N3, dZ, dT):
     """Standard Rusanov flux, cubic Burgers (no TVD limiting)."""
+    # dp/dz = N3 d(p^3)/dtau: flux f(u) = -u^3, speed |f'| = 3 u^2
+    # (local Lax-Friedrichs: (f_L + f_R)/2 - (a/2)(u_R - u_L), a = 3 max u^2).
     lambdahalf = jnp.maximum(field[:, :, :-1] ** 2, field[:, :, 1:] ** 2)
-    fluxhalf = -(field[:, :, :-1] ** 3 + field[:, :, 1:] ** 3) / 3 - \
-               lambdahalf * (field[:, :, 1:] - field[:, :, :-1])
+    fluxhalf = -(field[:, :, :-1] ** 3 + field[:, :, 1:] ** 3) / 2 - \
+               1.5 * lambdahalf * (field[:, :, 1:] - field[:, :, :-1])
     flux_diff = fluxhalf[:, :, 1:] - fluxhalf[:, :, :-1]
     return field.at[:, :, 1:-1].add(-N3 * dZ / dT * flux_diff)
 
@@ -1044,7 +1058,8 @@ def _rusanov_flux_tvd_cubic(field, N3, dZ, dT, beta_tvd):
     uL = field[:, :, :-1]
     uR = field[:, :, 1:]
     a = jnp.maximum(uL ** 2, uR ** 2)
-    fluxhalf = 0.5 * (-(uL ** 3 + uR ** 3) / 3) - 0.5 * a * (uR - uL)
+    # same interface flux as _rusanov_flux_standard_cubic (f = -u^3)
+    fluxhalf = -0.5 * (uL ** 3 + uR ** 3) - 1.5 * a * (uR - uL)
 
     flux_diff = fluxhalf[:, :, 1:] - fluxhalf[:, :, :-1]
 
@@ -1069,7 +1084,7 @@ def _kt_rhs_cubic(field, N3, dT):
     """KT RHS for cubic Burgers with MUSCL-MC reconstruction and a
     sonic-point fix.
 
-    The cubic flux f(u) = -u³/3 has wave speed f'(u) = -u² that is
+    The cubic flux f(u) = -u³ has wave speed f'(u) = -3u² that is
     sonic (zero) at u=0.  The plain KT central-upwind formula
     degenerates whenever the MUSCL-reconstructed cell-edge states
     straddle u=0: the a⁺ - a⁻ denominator collapses, and the standard
@@ -1093,12 +1108,12 @@ def _kt_rhs_cubic(field, N3, dT):
     u_minus = field[:, :, :-1] + 0.5 * sigma[:, :, :-1]
     u_plus = field[:, :, 1:] - 0.5 * sigma[:, :, 1:]
 
-    # Local wave speeds for cubic Burgers: f'(u) = -u² ≤ 0.
-    a_plus = jnp.maximum(jnp.maximum(-(u_minus ** 2), -(u_plus ** 2)), 0.0)
-    a_minus = jnp.minimum(jnp.minimum(-(u_minus ** 2), -(u_plus ** 2)), 0.0)
+    # dp/dz = N3 d(p^3)/dtau: flux f(u) = -u³, wave speed f'(u) = -3u² ≤ 0.
+    a_plus = jnp.maximum(jnp.maximum(-3.0 * u_minus ** 2, -3.0 * u_plus ** 2), 0.0)
+    a_minus = jnp.minimum(jnp.minimum(-3.0 * u_minus ** 2, -3.0 * u_plus ** 2), 0.0)
 
-    f_minus = -(u_minus ** 3) / 3.0
-    f_plus = -(u_plus ** 3) / 3.0
+    f_minus = -(u_minus ** 3)
+    f_plus = -(u_plus ** 3)
 
     denom = a_plus - a_minus
     safe_denom = jnp.where(jnp.abs(denom) < 1e-14, 1.0, denom)
@@ -1108,10 +1123,8 @@ def _kt_rhs_cubic(field, N3, dT):
         - a_plus * a_minus * (u_plus - u_minus)
     ) / safe_denom
 
-    # Sonic-fix: cell-centre Rusanov flux at the KT scaling convention
-    # (factor 1/2 in front of the symmetric central term and dissipation,
-    # matching the KT smooth-limit flux scale of -u³/3 rather than the
-    # _rusanov_flux_standard_cubic convention of -2u³/3).  Triggered when
+    # Sonic-fix: cell-centre Rusanov (local Lax-Friedrichs) flux for
+    # f(u) = -u³, the same as _rusanov_flux_standard_cubic.  Triggered when
     # the reconstructed states straddle u=0 (sign change) or the KT
     # denominator collapses.  Cell-centre (not MUSCL) values are used so
     # the symmetric flux can't itself produce a sonic crossing inside the
@@ -1119,7 +1132,7 @@ def _kt_rhs_cubic(field, N3, dT):
     uL_c = field[:, :, :-1]
     uR_c = field[:, :, 1:]
     a_rus = jnp.maximum(uL_c ** 2, uR_c ** 2)
-    rus_flux = 0.5 * (-(uL_c ** 3 + uR_c ** 3) / 3.0) - 0.5 * a_rus * (uR_c - uL_c)
+    rus_flux = -0.5 * (uL_c ** 3 + uR_c ** 3) - 1.5 * a_rus * (uR_c - uL_c)
 
     # Sonic detection: trigger on the MUSCL-reconstructed states straddling
     # u=0, the cell-centre states straddling u=0, or the KT denominator
@@ -1259,45 +1272,64 @@ def march_step_split_kt_obl(field, HH_half, abl_half, afilt3d_half,
 # local Q(r) per propagation step — a non-negative dissipation measure
 # that does NOT mix with diffractive lateral redistribution.
 # ---------------------------------------------------------------------------
-@jit
+@partial(jit, static_argnames=('heat',))
 def march_step_split_kt_with_loss(field, HH_half, abl_half, afilt3d_half,
-                                  N, dZ, dT):
-    """Split-step KT march that also returns the attenuation loss per pixel.
+        N, dZ, dT, obl_map=None, heat=False):
+    """Split-step KT march that also returns a per-pixel loss of sum_t p^2.
 
-    The ``jnp.maximum(0, ...)`` guard on each half-step difference is a
-    float32-ULP clip. ``I_before - I_after`` across an attenuation step
-    is theoretically non-negative (Parseval + dispersion-is-unitary), but
-    where the true per-pixel loss is sub-ULP the summation order can
-    produce a tiny negative value.
+    heat=False: the loss across the two attenuation half steps (each
+    clipped at zero against single-precision round-off).
+    heat=True: (attenuation loss + loss across the nonlinear sub-step)
+    / <k/kz>, the deposited heat in units of sum_t p^2.
+    The nonlinear loss is the energy dissipated at captured shocks. It
+    is not clipped, so its plane sum is exact.
     """
     I0 = jnp.sum(field ** 2, axis=2)
     field = _attenuation_step(field, afilt3d_half)
     I1 = jnp.sum(field ** 2, axis=2)
     field = _angular_spectrum_step(field, HH_half, abl_half)
+    if heat:
+        obl_s = _beam_obliquity_scalar(field, obl_map)
+    Ia = jnp.sum(field ** 2, axis=2)
     field = _kt_flux(field, N, dZ, dT)
+    Ib = jnp.sum(field ** 2, axis=2)
     field = _angular_spectrum_step(field, HH_half, abl_half)
     I2 = jnp.sum(field ** 2, axis=2)
     field = _attenuation_step(field, afilt3d_half)
     I3 = jnp.sum(field ** 2, axis=2)
     loss_per_step = jnp.maximum(0.0, I0 - I1) + jnp.maximum(0.0, I2 - I3)
+    if heat:
+        loss_per_step = (loss_per_step + (Ia - Ib)) / obl_s
     return field, loss_per_step
 
 
-@jit
+@partial(jit, static_argnames=('heat',))
 def march_step_split_kt_obl_with_loss(field, HH_half, abl_half, afilt3d_half,
-                                       obl_map, N, dZ, dT):
-    """Same as march_step_split_kt_with_loss with nonlinearity-obliquity."""
+        obl_map, N, dZ, dT, heat=False):
+    """Split-step KT march that also returns a per-pixel loss of sum_t p^2.
+
+    heat=False: the loss across the two attenuation half steps (each
+    clipped at zero against single-precision round-off).
+    heat=True: (attenuation loss + loss across the nonlinear sub-step)
+    / <k/kz>, the deposited heat in units of sum_t p^2.
+    The nonlinear loss is the energy dissipated at captured shocks. It
+    is not clipped, so its plane sum is exact.
+    """
     I0 = jnp.sum(field ** 2, axis=2)
     field = _attenuation_step(field, afilt3d_half)
     I1 = jnp.sum(field ** 2, axis=2)
     field = _angular_spectrum_step(field, HH_half, abl_half)
-    N_eff = N * _beam_obliquity_scalar(field, obl_map)
-    field = _kt_flux(field, N_eff, dZ, dT)
+    obl_s = _beam_obliquity_scalar(field, obl_map)
+    Ia = jnp.sum(field ** 2, axis=2)
+    field = _kt_flux(field, N * obl_s, dZ, dT)
+    Ib = jnp.sum(field ** 2, axis=2)
     field = _angular_spectrum_step(field, HH_half, abl_half)
     I2 = jnp.sum(field ** 2, axis=2)
     field = _attenuation_step(field, afilt3d_half)
     I3 = jnp.sum(field ** 2, axis=2)
     loss_per_step = jnp.maximum(0.0, I0 - I1) + jnp.maximum(0.0, I2 - I3)
+    if heat:
+        loss_per_step = (loss_per_step + (Ia - Ib)) / obl_s
     return field, loss_per_step
 
 
@@ -1362,39 +1394,64 @@ def march_step_split_kt_obl_cubic(field, HH_half, abl_half, afilt3d_half,
     return field
 
 
-@jit
+@partial(jit, static_argnames=('heat',))
 def march_step_split_kt_with_loss_cubic(field, HH_half, abl_half, afilt3d_half,
-                                         N3, dZ, dT):
-    """Cubic KT split-step that also returns true per-pixel attenuation loss."""
+        N3, dZ, dT, obl_map=None, heat=False):
+    """Split-step KT march that also returns a per-pixel loss of sum_t p^2.
+
+    heat=False: the loss across the two attenuation half steps (each
+    clipped at zero against single-precision round-off).
+    heat=True: (attenuation loss + loss across the nonlinear sub-step)
+    / <k/kz>, the deposited heat in units of sum_t p^2.
+    The nonlinear loss is the energy dissipated at captured shocks. It
+    is not clipped, so its plane sum is exact.
+    """
     I0 = jnp.sum(field ** 2, axis=2)
     field = _attenuation_step(field, afilt3d_half)
     I1 = jnp.sum(field ** 2, axis=2)
     field = _angular_spectrum_step(field, HH_half, abl_half)
+    if heat:
+        obl_s = _beam_obliquity_scalar(field, obl_map)
+    Ia = jnp.sum(field ** 2, axis=2)
     field = _kt_flux_cubic(field, N3, dZ, dT)
+    Ib = jnp.sum(field ** 2, axis=2)
     field = _angular_spectrum_step(field, HH_half, abl_half)
     I2 = jnp.sum(field ** 2, axis=2)
     field = _attenuation_step(field, afilt3d_half)
     I3 = jnp.sum(field ** 2, axis=2)
     loss_per_step = jnp.maximum(0.0, I0 - I1) + jnp.maximum(0.0, I2 - I3)
+    if heat:
+        loss_per_step = (loss_per_step + (Ia - Ib)) / obl_s
     return field, loss_per_step
 
 
-@jit
-def march_step_split_kt_obl_with_loss_cubic(field, HH_half, abl_half,
-                                             afilt3d_half, obl_map,
-                                             N3, dZ, dT):
-    """Cubic KT split-step with obliquity, returning attenuation loss."""
+@partial(jit, static_argnames=('heat',))
+def march_step_split_kt_obl_with_loss_cubic(field, HH_half, abl_half, afilt3d_half,
+        obl_map, N3, dZ, dT, heat=False):
+    """Split-step KT march that also returns a per-pixel loss of sum_t p^2.
+
+    heat=False: the loss across the two attenuation half steps (each
+    clipped at zero against single-precision round-off).
+    heat=True: (attenuation loss + loss across the nonlinear sub-step)
+    / <k/kz>, the deposited heat in units of sum_t p^2.
+    The nonlinear loss is the energy dissipated at captured shocks. It
+    is not clipped, so its plane sum is exact.
+    """
     I0 = jnp.sum(field ** 2, axis=2)
     field = _attenuation_step(field, afilt3d_half)
     I1 = jnp.sum(field ** 2, axis=2)
     field = _angular_spectrum_step(field, HH_half, abl_half)
-    N3_eff = N3 * _beam_obliquity_scalar(field, obl_map)
-    field = _kt_flux_cubic(field, N3_eff, dZ, dT)
+    obl_s = _beam_obliquity_scalar(field, obl_map)
+    Ia = jnp.sum(field ** 2, axis=2)
+    field = _kt_flux_cubic(field, N3 * obl_s, dZ, dT)
+    Ib = jnp.sum(field ** 2, axis=2)
     field = _angular_spectrum_step(field, HH_half, abl_half)
     I2 = jnp.sum(field ** 2, axis=2)
     field = _attenuation_step(field, afilt3d_half)
     I3 = jnp.sum(field ** 2, axis=2)
     loss_per_step = jnp.maximum(0.0, I0 - I1) + jnp.maximum(0.0, I2 - I3)
+    if heat:
+        loss_per_step = (loss_per_step + (Ia - Ib)) / obl_s
     return field, loss_per_step
 
 
@@ -1711,6 +1768,8 @@ def angular_spectrum_solve(
     ppp   : ndarray  (nX, nY, nZ) — peak positive pressure
     pI    : ndarray  (nX, nY, nZ) — time-integrated intensity
     pIloss: ndarray  (nX, nY, nZ) — intensity loss due to attenuation
+                                    (with useShockHeat: attenuation plus
+                                    shock loss, divided by <k/kz>)
     zaxis : ndarray  (nZ,)        — propagation coordinates
     pax   : ndarray  (nT, nZ)     — axial pressure trace
     tof   : ndarray  (nX, nY, nZ) — time-of-flight at each step, only
@@ -1748,7 +1807,10 @@ def angular_spectrum_solve(
     max_amp = np.max(np.abs(initial_field))
     # Stability-margin amplitude factor: max|p| for quadratic, max|p|² for
     # cubic (since cubic Burgers has λ(u)=u², so the CFL is N₃·dZ·u²/dT).
-    amp_factor_init = max_amp ** 2 if _cubic else max_amp
+    # Characteristic speed is 2 N |p| (quadratic) or 3 N₃ p² (cubic), so
+    # the margins below are true CFL numbers of the nonlinear step.
+    _speed = 3.0 if _cubic else 2.0
+    amp_factor_init = _speed * (max_amp ** 2 if _cubic else max_amp)
     dZ = min(params.stabilityRecoveryFactor * params.dT
              / (amp_factor_init * N + 1e-30),
              params.dZmin) if max_amp > 0 else params.dZmin
@@ -1830,7 +1892,7 @@ def angular_spectrum_solve(
     ops = _to_jax(HH, HH_half, abl_np, abl_half_np, afilt3d_np, afilt3d_half_np)
 
     # Beam-averaged obliquity map for nonlinearity correction (optional)
-    if params.useNonlinearityObliquity:
+    if params.useNonlinearityObliquity or params.useShockHeat:
         obl_map_np = precalculate_obliquity_map(
             nX, nY, nT, params.dX, params.dY, params.dT, c0)
         ops['obl_map'] = jnp.array(obl_map_np, dtype=jnp.float32)
@@ -1865,6 +1927,9 @@ def angular_spectrum_solve(
               f'useSplitStep={params.useSplitStep}, '
               f'fluxScheme={params.fluxScheme!r}). '
               f'Falling back to the legacy pIloss formula.')
+    if params.useShockHeat and not _atten_loss_supported:
+        raise ValueError('useShockHeat requires useAttenLoss=True, '
+                         'useSplitStep=True and fluxScheme="kt"')
     if _tof_enabled:
         _tof_t = (np.asarray(taxis) if taxis is not None
                   else np.arange(nT, dtype=np.float64) * params.dT)
@@ -1951,7 +2016,7 @@ def angular_spectrum_solve(
         # CFL margin: for quadratic Burgers λ(u)=u → factor of |u|;
         # for cubic Burgers λ(u)=u² → factor of u². The same recovery
         # formula is used to pick the next dZ when the margin is exceeded.
-        amp_factor = max_field ** 2 if _cubic else max_field
+        amp_factor = _speed * (max_field ** 2 if _cubic else max_field)
         _stab_margin = N * dZ_step / params.dT * amp_factor
         if _stab_margin > params.stabilityThreshold:
             if verbose:
@@ -1973,7 +2038,10 @@ def angular_spectrum_solve(
             field = jnp.array(initial_field, dtype=jnp.float32)
             ops_tuple = _build_operators(dZ)
             HH, HH_half, abl_np, abl_half_np, afilt3d_np, afilt3d_half_np = ops_tuple
+            _obl_keep = ops.get('obl_map')
             ops = _to_jax(*ops_tuple)
+            if _obl_keep is not None:
+                ops['obl_map'] = _obl_keep     # independent of dZ
             max_steps = int(np.ceil(params.propDist / dZ)) + 100
             pnp = np.zeros((nX, nY, max_steps), dtype=np.float32)
             ppp = np.zeros((nX, nY, max_steps), dtype=np.float32)
@@ -2022,7 +2090,8 @@ def angular_spectrum_solve(
                                if _cubic else march_step_split_kt_obl_with_loss)
                         field, atten_loss_step_d = _fn(
                             field, step_ops['HH_half'], step_ops['abl_half'], step_ops['afilt3d_half'],
-                            obl_map_op, N, dZ_step, params.dT)
+                            obl_map_op, N, dZ_step, params.dT,
+                            heat=params.useShockHeat)
                     else:
                         _fn = (march_step_split_kt_obl_cubic
                                if _cubic else march_step_split_kt_obl)
@@ -2035,7 +2104,9 @@ def angular_spectrum_solve(
                                if _cubic else march_step_split_kt_with_loss)
                         field, atten_loss_step_d = _fn(
                             field, step_ops['HH_half'], step_ops['abl_half'], step_ops['afilt3d_half'],
-                            N, dZ_step, params.dT)
+                            N, dZ_step, params.dT,
+                            obl_map=ops.get('obl_map'),
+                            heat=params.useShockHeat)
                     else:
                         _fn = (march_step_split_kt_cubic
                                if _cubic else march_step_split_kt)
