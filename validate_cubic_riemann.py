@@ -101,24 +101,11 @@ def make_initial(tau, u_L, u_R):
 def march(scheme, field, dZ, dT, n_steps, beta_tvd=2.0):
     """Run cubic flux n_steps times. Returns (1,1,nT).
 
-    The cubic flux schemes follow distinct conventions inherited from
-    the existing quadratic implementation:
-      - Rusanov (and TVD-Rusanov): F_code_smooth = -(u_L³+u_R³)/3
-        ≈ -2u³/3 (the symmetric flux is doubled). Calibration to the
-        canonical PDE ∂u/∂z = -∂(-u³/3)/∂τ requires N₃ = 0.5.
-      - KT (Kurganov-Tadmor): the central-upwind formula reduces to
-        f_plus = -u³/3 in the smooth limit (single form). Calibration
-        to the same PDE requires N₃ = 1.0.
-    Both schemes match the analytical Rankine-Hugoniot shock speed
-    s = -(u_L²+u_L·u_R+u_R²)/3 with these scheme-specific coefficients.
+    All cubic kernels solve du/dz = N3 d(u^3)/dtau (flux -u^3, speed
+    -3u^2), so N3 = 1/3 gives the canonical PDE du/dz = -d(-u^3/3)/dtau
+    whose Rankine-Hugoniot shock speed is s = -(u_L^2+u_L*u_R+u_R^2)/3.
     """
-    # Standard Rusanov uses doubled symmetric flux (F_code = -2u³/3).
-    # Both KT and TVD-Rusanov reduce to single form (F_code = -u³/3) in
-    # the smooth limit, so they need 2× the N₃ to match the same PDE.
-    if scheme == 'rusanov':
-        N3 = 0.5
-    else:                                    # 'rusanov_tvd' or 'kt'
-        N3 = 1.0
+    N3 = 1.0 / 3.0
     f = jnp.array(field)
     for _ in range(n_steps):
         if scheme == 'rusanov':

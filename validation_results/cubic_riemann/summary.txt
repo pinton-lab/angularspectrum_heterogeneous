@@ -3,16 +3,16 @@ Cubic-Burgers Riemann validation
 
 
 Test A: u_L=0.0, u_R=1.0
-  rusanov       : L² = 0.00817
+  rusanov       : L² = 0.00822
   rusanov_tvd   : L² = 0.15708
-  kt            : L² = 0.00557
+  kt            : L² = 0.00556
 
 Test B: u_L=1.0, u_R=0.0
   rusanov       : L² = 0.00178
   rusanov_tvd   : L² = 0.20640
-  kt            : L² = 0.00046
+  kt            : L² = 0.00045
 
 Test C: u_L=1.0, u_R=-1.0
-  rusanov       : L² = 0.01229
+  rusanov       : L² = 0.01224
   rusanov_tvd   : L² = 0.51837
   kt            : L² = 0.02643
